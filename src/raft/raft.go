@@ -202,8 +202,8 @@ func (rf *Raft) becomeFollower(term int32) {
 	if term > rf.currentTerm {
 		rf.currentTerm = term
 		rf.votedFor = int32(len(rf.peers)) + 1
+		rf.persist()
 	}
-	rf.persist()
 }
 
 func (rf *Raft) becomeleader() {
@@ -225,83 +225,29 @@ func (rf *Raft) becomeleader() {
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-
-	reply.ID = rf.me
 	reply.Term = rf.currentTerm
 	reply.Votefor = int32(len(rf.peers)) + 1
-	if args.Term > rf.currentTerm {
-		rf.becomeFollower(args.Term)
-		if args.Lastterm > rf.log[len(rf.log)-1].Trem { //高任期不无脑投
-			rf.votedFor = int32(args.ID)
-			reply.Vote = true
-			reply.Votefor = int32(args.ID)
-			reply.Term = rf.currentTerm
-			rf.persist()
-			return
-		} else if args.Lastterm == rf.log[len(rf.log)-1].Trem { //同任期比日志长度
-			if args.Lastindex >= int32(len(rf.log)-1) {
-				rf.votedFor = int32(args.ID)
-				reply.Vote = true
-				reply.Votefor = int32(args.ID)
-				reply.Term = rf.currentTerm
-				rf.persist()
-				return
-			} else {
-				reply.Vote = false
-				return
-			}
-		} else { //小任期直接拒绝
-			reply.Vote = false
-			return
-		}
-
-	} else if args.Term == rf.currentTerm { //下面同任期的比较不变
-		if rf.status == "leader" {
-			reply.Term = rf.currentTerm
-			return
-		}
-		if args.ID == int(rf.votedFor) {
-			upToDate := args.Lastterm > rf.log[len(rf.log)-1].Trem ||
-				(args.Lastterm == rf.log[len(rf.log)-1].Trem && args.Lastindex >= int32(len(rf.log)-1))
-			if upToDate {
-				reply.Votefor = int32(args.ID)
-				reply.Vote = true
-			} else {
-			}
-			return
-		} else if rf.votedFor != int32(len(rf.peers))+1 {
-			reply.Vote = false
-			return
-		}
-		if args.Lastterm > rf.log[len(rf.log)-1].Trem { //
-
-			rf.votedFor = int32(args.ID)
-			reply.Vote = true
-			reply.Votefor = int32(args.ID)
-			reply.Term = rf.currentTerm
-			rf.persist()
-			return
-		} else if args.Lastterm == rf.log[len(rf.log)-1].Trem { //同任期比日志长度
-			if args.Lastindex >= int32(len(rf.log)-1) {
-				rf.votedFor = int32(args.ID)
-				reply.Vote = true
-				reply.Votefor = int32(args.ID)
-				reply.Term = rf.currentTerm
-				rf.persist()
-				return
-			} else {
-				reply.Vote = false
-				return
-			}
-		} else { //小任期直接拒绝
-			reply.Vote = false
-			return
-		}
-	} else {
-		reply.Vote = false
+	if args.Term < rf.currentTerm { //这条路径返回后会把任期小的候选者重置为跟随者，直接返回安全且重置计数器
 		return
 	}
-
+	if args.Term > rf.currentTerm {
+		rf.becomeFollower(args.Term) //把自己更新为新任期，这是合法的操作也很安全，重置了选票
+		reply.Term = rf.currentTerm
+	}
+	if rf.votedFor != int32(len(rf.peers))+1 { //已经投过了
+		if rf.votedFor == int32(args.ID) { //投的是请求的，先判断现在还满不满足条件再判断,直接走空进下面的判断即可,同时这一票也不应该放
+		} else {
+			return
+		}
+	}
+	sendlastterm := args.Lastterm
+	sendlen := args.Lastindex
+	if sendlastterm > rf.lastlogtrem() || (sendlastterm == rf.lastlogtrem() && sendlen >= int32(len(rf.log)-1)) {
+		//最后一条任期大，认为更新，同任期，谁长认为更新
+		reply.Votefor = int32(args.ID)
+		rf.votedFor = int32(args.ID)
+		rf.persist()
+	}
 	// Your code here (3A, 3B).
 }
 func (rf *Raft) lastlogtrem() (i int32) {
@@ -313,34 +259,17 @@ func (rf *Raft) AppendEntries(args *AppendEntries, reply *AppendEntriesReplay) {
 	reply.Followerterm = rf.currentTerm
 	reply.Accpet = true
 	reply.Rcpreply = args.Rcp
-	if args.Leaderterm < rf.currentTerm {
+	if args.Leaderterm < rf.currentTerm { //直接返回，让对面退位
 		return
 	}
 	if args.Leaderterm > rf.currentTerm { //遇见高任期
 		reply.Accpet = false
-		rf.votedFor = int32(len(rf.peers) + 1)
-		if args.Preindex > int32(len(rf.log)) {
-			reply.Xterm = -1
-			reply.Followerlen = int32(len(rf.log))
-		} else {
-			reply.Xterm = rf.log[args.Preindex-1].Trem
-			reply.Xindex = int32(rf.findstart(int(reply.Xterm), len(rf.log)))
-			reply.Followerlen = int32(len(rf.log))
-		}
-		rf.becomeFollower(args.Leaderterm)
-		return
+		rf.becomeFollower(args.Leaderterm) //更新任期，继续往下走
+		reply.Followerterm = rf.currentTerm
 	}
 	if args.Leaderterm == rf.currentTerm && rf.status == "leader" { //守卫防脑裂
 		reply.Accpet = false
 		rf.votedFor = int32(len(rf.peers) + 1)
-		if args.Preindex > int32(len(rf.log)) {
-			reply.Xterm = -1
-			reply.Followerlen = int32(len(rf.log))
-		} else {
-			reply.Xterm = rf.log[args.Preindex-1].Trem
-			reply.Xindex = int32(rf.findstart(int(reply.Xterm), len(rf.log)))
-			reply.Followerlen = int32(len(rf.log))
-		}
 		rf.heart = true
 		rf.becomeFollower(args.Leaderterm)
 		return
@@ -366,35 +295,29 @@ func (rf *Raft) AppendEntries(args *AppendEntries, reply *AppendEntriesReplay) {
 		}
 		if cut > int32(len(rf.log)) {
 			cut = int32(len(rf.log))
-		}
+		} //cut钳制，不能截去已经提交的部分，但是一般也不会有错误，还适用于比leader长的日志
 		rf.log = rf.log[:cut]
 		if rf.lastapply >= int32(len(rf.log)) {
 			rf.lastapply = int32(len(rf.log)) - 1
 		}
 		if rf.commitindex >= int32(len(rf.log)) {
 			rf.commitindex = int32(len(rf.log)) - 1
-		}
+		} //同理截取部分不能改变lastapply和commitindex
 		entryStart := 0
 		if args.Preindex < cut {
 			entryStart = int(cut - args.Preindex)
 		}
 		if entryStart < len(args.Entry) {
 			rf.log = append(rf.log, args.Entry[entryStart:]...)
-		}
+		} //直接在本次加回来
 		rf.persist()
-		reply.Matchindex = int32(len(rf.log)) - 1 //加日志成功了才返回对应的值
-		if len(args.Entry) == 0 {                 //空的不变
-			reply.Matchindex = int32(len(rf.log)) - 1
-			rf.becomeFollower(args.Leaderterm)
-		} else { //不为空才将日志进行改变
-			reply.Matchindex = int32(len(rf.log)) - 1
-			rf.becomeFollower(args.Leaderterm)
-		}
+		reply.Matchindex = int32(len(rf.log)) - 1
+		rf.becomeFollower(args.Leaderterm)
 		target := args.Leadermatchindex
 		if target > int32(len(rf.log))-1 {
 			target = int32(len(rf.log)) - 1
 		}
-		if rf.commitindex < target && rf.log[target].Trem == rf.currentTerm {
+		if rf.commitindex < target && rf.log[target].Trem == rf.currentTerm { // 只能提交本任期的日志
 			rf.commitindex = target
 		}
 		rf.persist()
@@ -460,13 +383,13 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 		return index, term, isLeader
 	} else {
 		term = int(rf.currentTerm)
-		index = len(rf.log) - 1
+		index = len(rf.log)
 		newentry := ApplyMsg{
 			Trem:    rf.currentTerm,
 			Command: command,
 		}
-		rf.log = append(rf.log, newentry)
-		rf.matchindex[rf.me] = int32(len(rf.log) - 1)
+		rf.log = append(rf.log, newentry)   //客户端加日志
+		rf.matchindex[rf.me] = int32(index) //更新leader自己的已有日志
 		rf.persist()
 		rf.mu.Unlock()
 
@@ -497,17 +420,21 @@ func (rf *Raft) killed() bool {
 }
 func (rf *Raft) startElection() {
 	rf.mu.Lock()
+	rf.status = "candidate"
+	rf.currentTerm++
+	rf.votedFor = int32(rf.me)
+	rf.persist()
 	Term := rf.currentTerm
 	ID := rf.me
 	rf.votecounter = 1
 	Lastterm := rf.log[len(rf.log)-1].Trem
 	Lastindex := len(rf.log) - 1
-	rf.mu.Unlock()
+	rf.mu.Unlock() //这里不推荐检查了，刚放锁，而且在发RPC里加锁有竞态 ,只在放锁进函数的时候检查
 	for i := range rf.peers {
 		if i == rf.me {
 			continue
 		}
-		go func(temp int, term int32, ID int) {
+		go func(temp int, term int32, ID int, Lastindex int, Lastterm int32) {
 			var args RequestVoteArgs
 			args.Term = Term
 			args.ID = ID
@@ -537,25 +464,11 @@ func (rf *Raft) startElection() {
 				rf.mu.Unlock()
 			}
 
-		}(i, Term, ID) //发送rpc终点
+		}(i, Term, ID, Lastindex, Lastterm) //发送rpc终点
 
 	} //迭代器终点
 }
-func (rf *Raft) findidex(index int, term int, searchlen int) int {
-	start := sort.Search(searchlen, func(j int) bool {
-		return int(rf.log[j].Trem) >= term
-	})
-	end := sort.Search(searchlen, func(j int) bool {
-		return int(rf.log[j].Trem) > term
-	})
-	// strat 是第一个 >= targetTerm 的索引
-	for ; start <= end-1; start++ {
-		if start == index {
-			return start
-		}
-	}
-	return -1
-}
+
 func (rf *Raft) findstart(term int, searchlen int) int {
 	start := sort.Search(searchlen, func(j int) bool {
 		return int(rf.log[j].Trem) >= term
@@ -584,18 +497,17 @@ func (rf *Raft) Heartbeating() {
 			var reply AppendEntriesReplay
 			ok := rf.sendAppendEntries(i, &args, &reply)
 			rf.mu.Lock()
+			if reply.Followerterm > rf.currentTerm { //leader的任期没有对方高，退位
+				rf.becomeFollower(reply.Followerterm) //退位
+				rf.persist()
+				rf.mu.Unlock()
+				return
+			}
 			if rf.status != "leader" || rf.currentTerm != reply.Followerterm { //没有过滤旧任期的回复
 				rf.mu.Unlock()
 				return
 			}
-			if ok != true || reply.Rcpreply != rf.Rcp[i] {
-				rf.mu.Unlock()
-				return
-			}
-			if reply.Followerterm > rf.currentTerm {
-				rf.votedFor = int32(len(rf.peers)) + 1
-				rf.becomeFollower(reply.Followerterm) //退位
-				rf.persist()
+			if ok != true || reply.Rcpreply != rf.Rcp[i] { //过滤旧的RPC回复
 				rf.mu.Unlock()
 				return
 			}
@@ -603,13 +515,10 @@ func (rf *Raft) Heartbeating() {
 				if rf.matchindex[i] < reply.Matchindex {
 					rf.matchindex[i] = reply.Matchindex //记录对应的值,大于保留原来的值不用变
 				}
-				if rf.matchindex[i] > int32(len(rf.log))-1 {
+				if rf.matchindex[i] > int32(len(rf.log))-1 { //不能交的比leader还长
 					rf.matchindex[i] = int32(len(rf.log)) - 1
 				}
-				rf.preindex[i] = rf.matchindex[i] + 1
-				if rf.preindex[i] > int32(len(rf.log)) {
-					rf.preindex[i] = int32(len(rf.log))
-				}
+				rf.preindex[i] = rf.matchindex[i] + 1 //按预期发总是没错的，虽然会增大RPC大小，这里的preindex[i]不会超出leader本身大小
 				if rf.preindex[i] >= 1 {
 					rf.pretrem[i] = rf.log[rf.preindex[i]-1].Trem
 				}
@@ -624,17 +533,23 @@ func (rf *Raft) Heartbeating() {
 					rf.mu.Unlock()
 					return
 				}
-				if rf.commitindex < madian && rf.log[madian].Trem == rf.currentTerm {
+				if rf.commitindex < madian && rf.log[madian].Trem == rf.currentTerm { //同理leader也只能提交本任期的日志
 					rf.commitindex = madian
-					rf.persist()
 				}
 				rf.mu.Unlock()
 				return
 			} else if reply.Accpet != true && reply.Followerterm == rf.currentTerm {
 				if reply.Xterm == -1 {
-					rf.preindex[i] = reply.Followerlen
+					nextIdx := reply.Followerlen
+					if nextIdx < 1 {
+						nextIdx = 1
+					}
+					if nextIdx > int32(len(rf.log)) {
+						nextIdx = int32(len(rf.log))
+					}
+					rf.preindex[i] = nextIdx
 					rf.pretrem[i] = rf.log[rf.preindex[i]-1].Trem //下次走args.Preindex-1 <= int32(len(rf.log))-1路线，直接对齐,这里不用保护因为不会直接把Followerlen传进来了
-					if rf.matchindex[i] > rf.preindex[i] {
+					if rf.matchindex[i] > rf.preindex[i] {        //避免虚高的matchindex[i]
 						rf.matchindex[i] = rf.preindex[i] - 1
 						if rf.matchindex[i] < 0 {
 							rf.matchindex[i] = 0
@@ -642,31 +557,26 @@ func (rf *Raft) Heartbeating() {
 					}
 					rf.mu.Unlock()
 					return
-				} else { //冲突日志的处理
-					ans := rf.findidex(int(reply.Xindex), int(reply.Xterm), len(rf.log))
-					if ans != -1 { //可以找到对应的日志，说明leader在这个任期比该跟随者接收的日志少
-						rf.preindex[i] = int32(ans) + 1         //重新定位即可
-						if rf.preindex[i] <= rf.matchindex[i] { //避免matchindex[i]虚高重复计数
-							rf.matchindex[i] = rf.preindex[i] - 1
-						}
-						if rf.preindex[i] < 1 {
-							rf.preindex[i] = 1
-						}
-						if rf.preindex[i] > int32(len(rf.log)) {
-							rf.preindex[i] = int32(len(rf.log))
-						}
-						rf.pretrem[i] = rf.log[rf.preindex[i]-1].Trem
-					} else { //leader根本没有这个任期的任何日志
-						rf.preindex[i] = reply.Xindex
-						if rf.preindex[i] <= rf.matchindex[i] {
-							rf.matchindex[i] = rf.preindex[i] - 1
-						}
-						if rf.preindex[i] < 1 {
-							rf.preindex[i] = 1
-						}
-						if rf.preindex[i] > int32(len(rf.log)) {
-							rf.preindex[i] = int32(len(rf.log))
-						}
+				} else { // 冲突日志的处理
+					var nextIdx int32
+					if int(reply.Xindex) < len(rf.log) && rf.log[reply.Xindex].Trem == reply.Xterm {
+						nextIdx = reply.Xindex + 1
+					} else {
+						nextIdx = reply.Xindex
+					}
+					if nextIdx < 1 {
+						nextIdx = 1
+					}
+					if nextIdx > int32(len(rf.log)) {
+						nextIdx = int32(len(rf.log))
+					}
+					rf.preindex[i] = nextIdx
+					if rf.matchindex[i] >= rf.preindex[i] {
+						rf.matchindex[i] = rf.preindex[i] - 1
+					}
+					if rf.preindex[i] == 1 {
+						rf.pretrem[i] = 0
+					} else {
 						rf.pretrem[i] = rf.log[rf.preindex[i]-1].Trem
 					}
 					rf.mu.Unlock()
@@ -679,26 +589,43 @@ func (rf *Raft) Heartbeating() {
 	}
 }
 func (rf *Raft) applyCh() {
-	for rf.killed() == false {
+	for !rf.killed() {
 		rf.mu.Lock()
-		for rf.lastapply < rf.commitindex { //leader和其他走一个道路
-			rf.lastapply++
+		lastApplied := rf.lastapply
+		commitIndex := rf.commitindex
+		rf.mu.Unlock()
+
+		for lastApplied < commitIndex {
+			idx := lastApplied + 1 // 要发送的索引，先不修改 rf.last
+			rf.mu.Lock()
+			if idx >= int32(len(rf.log)) {
+				rf.mu.Unlock()
+				break
+			}
 			msg := ApplyMsg{
 				CommandValid: true,
-				Command:      rf.log[rf.lastapply].Command,
-				CommandIndex: int(rf.lastapply),
+				Command:      rf.log[idx].Command,
+				CommandIndex: int(idx),
 			}
 			rf.mu.Unlock()
-			select {
-			case rf.applymsg <- msg:
-			case <-time.After(50 * time.Millisecond):
-				if rf.killed() {
-					return
+			sent := false
+			for !sent && !rf.killed() {
+				select {
+				case rf.applymsg <- msg:
+					sent = true // 发送成功
+				case <-time.After(50 * time.Millisecond):
 				}
 			}
+			if rf.killed() {
+				return
+			}
 			rf.mu.Lock()
+			if rf.lastapply < idx {
+				rf.lastapply = idx
+			}
+			rf.mu.Unlock()
+			lastApplied = idx
 		}
-		rf.mu.Unlock()
 		time.Sleep(20 * time.Millisecond)
 	}
 }
@@ -749,13 +676,7 @@ func (rf *Raft) ticker() {
 				select {
 				case <-rf.stateCh:
 				case <-time.After(timeout):
-					rf.mu.Lock()
-					rf.status = "candidate"
-					rf.currentTerm++
-					rf.votedFor = int32(rf.me)
-					rf.persist()
-					rf.mu.Unlock()
-					rf.startElection()
+					rf.startElection() //所有投票逻辑全在投票函数中
 				}
 			} else {
 				rf.mu.Unlock()
@@ -781,7 +702,6 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.peers = peers
 	rf.persister = persister
 	rf.me = me
-
 	rf.mu.Lock()
 	rf.status = "follower"
 	rf.matchindex = make([]int32, len(rf.peers))
